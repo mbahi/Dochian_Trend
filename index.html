@@ -2259,9 +2259,27 @@
         const cand = lastTDSFCCandidate;
         if (!cand) msg = 'Reading structure…';
         else {
-          const rows = cand.steps.map(s => `<div>${s.name}: <b style="color:${s.status==='Pass'?'var(--brass)':s.status==='Fail'?'var(--steel)':'var(--faint)'}">${s.status}</b> — ${s.detail}</div>`).join('');
-          msg = `<div style="margin-bottom:6px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b>${cand.status}</b>, GATE ${cand.gate?'ON':'OFF'} (D1+H4)</div>${rows}`+
-            (cand.invalidReason ? `<div style="margin-top:6px;color:var(--steel)">Invalidated: ${cand.invalidReason}</div>` : '');
+          // One wrapper div so this whole block is a SINGLE flex child of
+          // .idle-ticket (display:flex + justify-content:center, built for
+          // a short centered one-liner) — multiple sibling rows emitted
+          // directly used to each become their own flex item and wrap/
+          // interleave unreadably on narrow phone widths. A real <table>
+          // inside that single wrapper, left-aligned, is what actually
+          // reads cleanly there.
+          const statusColor = s => s==='Pass' ? 'var(--brass)' : s==='Fail' ? 'var(--steel)' : 'var(--faint)';
+          const rows = cand.steps.map(s => `<tr>
+              <td style="padding:5px 8px 5px 0;white-space:nowrap;color:var(--faint)">${s.name}</td>
+              <td style="padding:5px 8px;white-space:nowrap;font-weight:700;color:${statusColor(s.status)}">${s.status}</td>
+              <td style="padding:5px 0;color:var(--text)">${s.detail}</td>
+            </tr>`).join('');
+          const candColor = cand.status==='Valid' ? 'var(--brass)' : cand.status==='Invalid' ? 'var(--steel)' : 'var(--faint)';
+          msg = `<div style="width:100%;text-align:left;font-size:12px">
+            <div style="margin-bottom:8px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b style="color:${candColor}">${cand.status}</b>, GATE <b style="color:${cand.gate?'var(--brass)':'var(--steel)'}">${cand.gate?'ON':'OFF'}</b> (D1+H4)</div>
+            <table style="width:100%;border-collapse:collapse">
+              <tbody>${rows}</tbody>
+            </table>
+            ${cand.invalidReason ? `<div style="margin-top:8px;color:var(--steel)">Invalidated: ${cand.invalidReason}</div>` : ''}
+          </div>`;
         }
       } else { // fvg
         msg = 'Reading structure — no BOS/CHoCH + unmitigated FVG confluence yet on this timeframe.';
