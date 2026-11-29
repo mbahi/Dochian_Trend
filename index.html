@@ -1898,41 +1898,61 @@
   // break — the spec doesn't bound this, and an unbounded search would
   // eventually find some bearish candle arbitrarily far away.
   const TD_ZONE_SEARCH_BARS = 10;
+  // Scans backward through H4's bull/bear events for the most recent one
+  // that qualifies (its own candle is a displacement candle, AND it leaves
+  // a zone that's still unmitigated) — not just the single latest event.
+  // The original version gave up the instant the newest break happened to
+  // be an ordinary close rather than a big one (the common case — most
+  // BOS/CHoCH breaks aren't oversized candles), even when an earlier
+  // qualifying break had left a zone that was still perfectly valid and
+  // unmitigated right now. That made "H4 zone" read N/A far more often
+  // than the underlying structure actually warranted. Whether the found
+  // zone is currently TOUCHING is still just informational (Pass vs Fail)
+  // and is not itself a reason to keep searching further back — only "no
+  // zone candle found" or "mitigated" advance to the next older event.
   function findH4ZoneBull(h4){
     const swings = computeSwingsTD(h4, TD_SWING_N);
     const structure = computeStructureEvents(h4, swings);
     const bullEvents = structure.events.filter(e => e.direction==='bull');
-    if (!bullEvents.length) return null;
-    const ev = bullEvents[bullEvents.length-1];
-    if (!isDisplacementCandle(h4, ev.index, TD_DISP_MULT, true)) return null;
-    let zoneIdx = -1;
-    for (let i=ev.index-1; i>=Math.max(0, ev.index-TD_ZONE_SEARCH_BARS); i--){
-      if (h4[i].close < h4[i].open){ zoneIdx = i; break; }
+    for (let k=bullEvents.length-1; k>=0; k--){
+      const ev = bullEvents[k];
+      if (!isDisplacementCandle(h4, ev.index, TD_DISP_MULT, true)) continue;
+      let zoneIdx = -1;
+      for (let i=ev.index-1; i>=Math.max(0, ev.index-TD_ZONE_SEARCH_BARS); i--){
+        if (h4[i].close < h4[i].open){ zoneIdx = i; break; }
+      }
+      if (zoneIdx < 0) continue;
+      const zoneHigh = h4[zoneIdx].high, zoneLow = h4[zoneIdx].low;
+      let mitigated = false;
+      for (let i=zoneIdx+1; i<h4.length; i++){ if (h4[i].close < zoneLow){ mitigated = true; break; } }
+      if (mitigated) continue;
+      const last = h4[h4.length-1];
+      const touching = last.low <= zoneHigh && last.high >= zoneLow;
+      return { zoneIdx, zoneHigh, zoneLow, eventIdx: ev.index, touching };
     }
-    if (zoneIdx < 0) return null;
-    const zoneHigh = h4[zoneIdx].high, zoneLow = h4[zoneIdx].low;
-    for (let i=zoneIdx+1; i<h4.length; i++){ if (h4[i].close < zoneLow) return null; } // mitigated
-    const last = h4[h4.length-1];
-    const touching = last.low <= zoneHigh && last.high >= zoneLow;
-    return { zoneIdx, zoneHigh, zoneLow, eventIdx: ev.index, touching };
+    return null;
   }
   function findH4ZoneBear(h4){
     const swings = computeSwingsTD(h4, TD_SWING_N);
     const structure = computeStructureEvents(h4, swings);
     const bearEvents = structure.events.filter(e => e.direction==='bear');
-    if (!bearEvents.length) return null;
-    const ev = bearEvents[bearEvents.length-1];
-    if (!isDisplacementCandle(h4, ev.index, TD_DISP_MULT, false)) return null;
-    let zoneIdx = -1;
-    for (let i=ev.index-1; i>=Math.max(0, ev.index-TD_ZONE_SEARCH_BARS); i--){
-      if (h4[i].close > h4[i].open){ zoneIdx = i; break; }
+    for (let k=bearEvents.length-1; k>=0; k--){
+      const ev = bearEvents[k];
+      if (!isDisplacementCandle(h4, ev.index, TD_DISP_MULT, false)) continue;
+      let zoneIdx = -1;
+      for (let i=ev.index-1; i>=Math.max(0, ev.index-TD_ZONE_SEARCH_BARS); i--){
+        if (h4[i].close > h4[i].open){ zoneIdx = i; break; }
+      }
+      if (zoneIdx < 0) continue;
+      const zoneHigh = h4[zoneIdx].high, zoneLow = h4[zoneIdx].low;
+      let mitigated = false;
+      for (let i=zoneIdx+1; i<h4.length; i++){ if (h4[i].close > zoneHigh){ mitigated = true; break; } }
+      if (mitigated) continue;
+      const last = h4[h4.length-1];
+      const touching = last.low <= zoneHigh && last.high >= zoneLow;
+      return { zoneIdx, zoneHigh, zoneLow, eventIdx: ev.index, touching };
     }
-    if (zoneIdx < 0) return null;
-    const zoneHigh = h4[zoneIdx].high, zoneLow = h4[zoneIdx].low;
-    for (let i=zoneIdx+1; i<h4.length; i++){ if (h4[i].close > zoneHigh) return null; } // mitigated
-    const last = h4[h4.length-1];
-    const touching = last.low <= zoneHigh && last.high >= zoneLow;
-    return { zoneIdx, zoneHigh, zoneLow, eventIdx: ev.index, touching };
+    return null;
   }
   // Per the methodology's own example ("price retraces into a demand zone,
   // takes out sell-side liquidity and starts showing bullish displacement"),
