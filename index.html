@@ -296,6 +296,9 @@
     <label id="htfFilterWrap" style="display:none;align-items:center;gap:6px;margin-left:8px;font-family:var(--mono);font-size:10.5px;color:var(--faint)">
       <input type="checkbox" id="htfFilter"> Require H4 trend agreement
     </label>
+    <label id="tdsfcGateWrap" style="display:none;align-items:center;gap:6px;margin-left:8px;font-family:var(--mono);font-size:10.5px;color:var(--faint)" title="Off (default): GATE = D1 bias + H1 sweep/CHoCH, H4 zone/reaction excluded (the current experiment). On: GATE additionally requires H4 zone + H4 reaction — the original design, so Run Backtest/Batch Scan can compare both side by side.">
+      <input type="checkbox" id="tdsfcRequireH4"> Require H4 in GATE
+    </label>
     <span style="display:flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10.5px;color:var(--faint)">
       spread cost <input type="number" id="spreadInput" value="0.05" min="0" step="0.01" style="width:52px;background:var(--ledger);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:5px 6px;font-family:var(--mono)"> R/trade
     </span>
@@ -2238,7 +2241,7 @@
   // against live candlesByTf data (see the thin wrapper below) AND against
   // a backtest's own no-lookahead walk-forward slices (simulateTDSFCBacktest)
   // without maintaining two copies of the rule logic.
-  function buildTDSFCCandidateFrom(d1, h4, h1, m15, dir){
+  function buildTDSFCCandidateFrom(d1, h4, h1, m15, dir, requireH4Gate){
     const steps = [];
     const bullish = dir==='bull';
 
@@ -2268,12 +2271,17 @@
       detail: !zone ? 'no H4 zone yet' : !h4Pass ? 'zone exists but price has not returned to it yet'
         : h4ReactionPass ? `swept ${h4Reaction.sweep.sweptLevel} then displaced` : 'at the zone, but no sweep + displacement reaction yet'});
 
-    // EXPERIMENTAL (by request): GATE no longer requires H4 zone/reaction —
-    // testing whether H4 was the reason GATE never turned ON. H4 zone and
-    // H4 reaction above are still computed and shown for comparison, just
-    // no longer counted toward the gate. GATE is now D1 bias AND H1's
-    // sweep+CHoCH both confirming — false until H1 CHoCH actually passes
-    // below (h1 hasn't confirmed anything yet while this is still false).
+    // GATE's H4 requirement is now a runtime toggle ("Require H4 in GATE",
+    // next to Run Backtest when TD-SFC is selected) rather than fixed, so
+    // Run Backtest/Batch Scan can compare both side by side instead of
+    // needing a code change to switch. Default (unchecked, requireH4Gate
+    // falsy) is the standing experiment testing whether H4 was the reason
+    // GATE never turned ON: GATE = D1 bias AND H1 sweep+CHoCH, H4 zone/
+    // reaction excluded (still computed and shown above either way, just
+    // not counted). Checked: GATE = D1 bias AND H4 zone AND H4 reaction AND
+    // H1 sweep+CHoCH — the original design. Either way this stays false
+    // until H1 CHoCH actually passes below (h1 hasn't confirmed anything
+    // yet while this is still false).
 
     if (!h1 || !h1.length){
       steps.push({name:'H1 sweep', status:'N/A', detail:'no H1 data yet'});
@@ -2292,8 +2300,8 @@
       return {dir, steps, status:'Watching', ticket:null, gate:false, plannedR:null};
     }
     steps.push({name:'H1 CHoCH', status:'Pass', detail:`closed through ${choch.brokenLevel} on a displacement candle`});
-    // H1 sweep + CHoCH both confirmed from here on — gate is just D1 now.
-    const gate = d1Pass;
+    // H1 sweep + CHoCH both confirmed from here on.
+    const gate = requireH4Gate ? (d1Pass && h4Pass && h4ReactionPass) : d1Pass;
 
     if (!m15 || !m15.length){
       steps.push({name:'M15 sweep', status:'N/A', detail:'no M15 data yet'});
@@ -2360,7 +2368,8 @@
   }
   // Live wrapper — reads the always-subscribed candlesByTf buckets directly.
   function buildTDSFCCandidate(dir){
-    return buildTDSFCCandidateFrom(candlesByTf[86400], candlesByTf[14400], candlesByTf[3600], candlesByTf[900], dir);
+    const requireH4Gate = !!($('tdsfcRequireH4') && $('tdsfcRequireH4').checked);
+    return buildTDSFCCandidateFrom(candlesByTf[86400], candlesByTf[14400], candlesByTf[3600], candlesByTf[900], dir, requireH4Gate);
   }
 
   let lastTDSFCCandidate = null;
@@ -3014,7 +3023,7 @@
   // uses, extended with a third h1ptr). Runs the exact same
   // buildTDSFCCandidateFrom chain the live ticket uses — see the section
   // above — just fed walk-forward slices instead of candlesByTf directly.
-  function simulateTDSFCBacktest(m15hist, h1hist, h4hist, d1hist){
+  function simulateTDSFCBacktest(m15hist, h1hist, h4hist, d1hist, requireH4Gate){
     const WINDOW = MAXC;
     let lastKey = null;
     const trades = [];
@@ -3030,8 +3039,8 @@
       const h1Slice = h1hist.slice(Math.max(0, h1ptr-120), h1ptr+1);
       const h4Slice = h4hist.slice(Math.max(0, h4ptr-120), h4ptr+1);
       const d1Slice = d1hist.slice(Math.max(0, d1ptr-120), d1ptr+1);
-      const bull = buildTDSFCCandidateFrom(d1Slice, h4Slice, h1Slice, m15Windowed, 'bull');
-      const cand = bull.status==='Valid' ? bull : buildTDSFCCandidateFrom(d1Slice, h4Slice, h1Slice, m15Windowed, 'bear');
+      const bull = buildTDSFCCandidateFrom(d1Slice, h4Slice, h1Slice, m15Windowed, 'bull', requireH4Gate);
+      const cand = bull.status==='Valid' ? bull : buildTDSFCCandidateFrom(d1Slice, h4Slice, h1Slice, m15Windowed, 'bear', requireH4Gate);
       if (cand.status !== 'Valid') continue;
       const ticket = cand.ticket;
       if (ticket.key === lastKey) continue;
@@ -3314,8 +3323,11 @@
               </div>
             </div>`;
           };
+          const gateDesc = meta.requireH4Gate
+            ? 'D1 bias + H4 zone/reaction + H1 sweep/CHoCH — original design, H4 required'
+            : 'D1 bias + H1 sweep/CHoCH — experimental, H4 excluded';
           return `
-        <h3 style="font-size:12px;color:var(--faint);margin:16px 0 8px">By GATE (D1 bias + H1 sweep/CHoCH — experimental, H4 excluded) — does requiring it actually help?</h3>
+        <h3 style="font-size:12px;color:var(--faint);margin:16px 0 8px">By GATE (${gateDesc}) — does requiring it actually help?</h3>
         ${gateBlock('GATE ON', gateOn)}
         ${gateBlock('GATE OFF', gateOff)}`;
         })() : ''}
@@ -3387,8 +3399,8 @@
     if (bucket.kind === 'tdsfc' && bucket.data && bucket.h1 && bucket.htf && bucket.daily){
       if (!bucket.onComplete) $('backtestslot').innerHTML = `<div class="btpanel"><div class="btloading">Running walk-forward across ${bucket.data.length} M15 bars (D1/H4/H1 pointer-walked alongside)…</div></div>`;
       setTimeout(() => {
-        const trades = simulateTDSFCBacktest(bucket.data, bucket.h1, bucket.htf, bucket.daily);
-        const meta = {purpose:'backtest', sym:bucket.sym, tf:bucket.tf, strat:bucket.strat};
+        const trades = simulateTDSFCBacktest(bucket.data, bucket.h1, bucket.htf, bucket.daily, bucket.requireH4Gate);
+        const meta = {purpose:'backtest', sym:bucket.sym, tf:bucket.tf, strat:bucket.strat, requireH4Gate: bucket.requireH4Gate};
         if (bucket.onComplete) bucket.onComplete(trades, bucket.data, meta);
         else renderBacktestResults(trades, bucket.data, meta);
         delete pendingEABacktest[runId];
@@ -3449,7 +3461,8 @@
       const m15Depth = Math.min(60, Math.ceil(rawDepth * (3600 / 900)));
       if (!onComplete) $('backtestslot').innerHTML = `<div class="btpanel"><div class="btloading">Fetching ${m15Depth} page(s) of M15 history for ${symbolLabel(sym)} (plus H1/H4/D1 for the sweep->CHoCH->FVG chain)…</div></div>`;
       const runId = 'tdsfc' + Date.now() + Math.random().toString(36).slice(2,7);
-      pendingEABacktest[runId] = {kind:'tdsfc', sym, strat, tf:900, data_pages:[], h1_pages:[], htf_pages:[], daily_pages:[], onComplete};
+      const requireH4Gate = !!($('tdsfcRequireH4') && $('tdsfcRequireH4').checked);
+      pendingEABacktest[runId] = {kind:'tdsfc', sym, strat, tf:900, data_pages:[], h1_pages:[], htf_pages:[], daily_pages:[], onComplete, requireH4Gate};
       requestHistoryPage(sym, 900, 5000, 'latest', {runId, part:'data', pageIndex:0, pagesWanted:m15Depth});
       const h1Depth = Math.min(60, Math.ceil(rawDepth * (3600 / 3600)) || 1);
       requestHistoryPage(sym, 3600, 5000, 'latest', {runId, part:'h1', pageIndex:0, pagesWanted:h1Depth});
@@ -3836,6 +3849,7 @@
   $('btnFvg').addEventListener('click', () => { setStrategy('fvg'); });
   $('btnTDSFC').addEventListener('click', () => { setStrategy('tdsfc'); });
   $('htfFilter').addEventListener('change', renderAll);
+  $('tdsfcRequireH4').addEventListener('change', renderAll);
 
   const STRATEGY_BUTTON_MAP = [['btnMR','meanrev'],['btnFade','spike_fade'],
     ['btnFvg','fvg'],['btnTDSFC','tdsfc']];
@@ -3844,6 +3858,7 @@
     curStrategy = s;
     STRATEGY_BUTTON_MAP.forEach(([bid,val]) => $(bid).classList.toggle('active', val===s));
     $('htfFilterWrap').style.display = (s==='fvg') ? 'inline-flex' : 'none';
+    $('tdsfcGateWrap').style.display = (s==='tdsfc') ? 'inline-flex' : 'none';
     $('backtestslot').innerHTML = '';
     disclosedKey = null;
     savePrefs();
@@ -3869,6 +3884,7 @@
     curStrategy = strategy;
     STRATEGY_BUTTON_MAP.forEach(([bid,val]) => $(bid).classList.toggle('active', val===strategy));
     $('htfFilterWrap').style.display = (strategy==='fvg') ? 'inline-flex' : 'none';
+    $('tdsfcGateWrap').style.display = (strategy==='tdsfc') ? 'inline-flex' : 'none';
   })();
 
   updateSession();
