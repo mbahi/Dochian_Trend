@@ -1839,12 +1839,16 @@
   // a literal, testable rule so two signals with the same label are
   // genuinely the same setup.
   //
-  // D1 bias and H4 zone are NOT hard gates on whether a ticket gets built —
-  // the mechanical H1 sweep -> CHoCH -> M15 FVG -> R chain is what actually
-  // triggers a ticket, in whichever direction it fires. D1/H4 are evaluated
-  // independently in that same direction and drive the GATE tag shown in the
-  // idle message (gate ON = both agree) purely as an informational split —
-  // this app has no trade log to split stats by, unlike Structure Ledger's.
+  // D1 bias and H4 zone/reaction are NOT hard gates on whether a ticket gets
+  // built — the mechanical H1 sweep -> CHoCH -> M15 sweep -> CHoCH -> FVG ->
+  // R chain is what actually triggers a ticket, in whichever direction it
+  // fires. D1/H4/H1 are all evaluated independently in that same direction
+  // and drive the GATE tag shown in the idle message purely as an
+  // informational split — this app has no trade log to split stats by,
+  // unlike Structure Ledger's. GATE's own formula is currently EXPERIMENTAL
+  // (by request, to test whether H4 was the reason it never read ON): D1
+  // bias AND H1 sweep+CHoCH, with H4 zone/reaction excluded — see where
+  // `gate` is computed inside buildTDSFCCandidateFrom below.
 
   // Spec defaults, unchanged from the Structure Ledger port.
   let TD_SWING_N = 2;           // fractal lookback, N candles either side
@@ -2223,9 +2227,12 @@
   }
   // Runs the full rule chain for one direction against whatever D1/H4/H1/M15
   // arrays are handed to it. Returns the checklist (Pass/Fail/N/A per step),
-  // the overall status, the ticket (if any), and the GATE tag — D1 bias and
-  // H4 zone are evaluated here but do NOT block the ticket; see the section
-  // header above for why.
+  // the overall status, the ticket (if any), and the GATE tag. H4 zone/
+  // reaction are evaluated and shown here but do NOT block the ticket (see
+  // the section header above for why); GATE itself is currently D1 bias AND
+  // H1 sweep+CHoCH (H4 excluded) — an explicit experiment to test whether
+  // H4's requirements were the reason GATE never read ON. See the "EXPERIMENTAL"
+  // comment below where GATE is computed for the exact formula in effect.
   //
   // Split out from buildTDSFCCandidate so the exact same chain can run
   // against live candlesByTf data (see the thin wrapper below) AND against
@@ -2261,25 +2268,32 @@
       detail: !zone ? 'no H4 zone yet' : !h4Pass ? 'zone exists but price has not returned to it yet'
         : h4ReactionPass ? `swept ${h4Reaction.sweep.sweptLevel} then displaced` : 'at the zone, but no sweep + displacement reaction yet'});
 
-    const gate = d1Pass && h4Pass && h4ReactionPass;
+    // EXPERIMENTAL (by request): GATE no longer requires H4 zone/reaction —
+    // testing whether H4 was the reason GATE never turned ON. H4 zone and
+    // H4 reaction above are still computed and shown for comparison, just
+    // no longer counted toward the gate. GATE is now D1 bias AND H1's
+    // sweep+CHoCH both confirming — false until H1 CHoCH actually passes
+    // below (h1 hasn't confirmed anything yet while this is still false).
 
     if (!h1 || !h1.length){
       steps.push({name:'H1 sweep', status:'N/A', detail:'no H1 data yet'});
-      return {dir, steps, status:'Watching', ticket:null, gate, plannedR:null};
+      return {dir, steps, status:'Watching', ticket:null, gate:false, plannedR:null};
     }
     const sweep = bullish ? findH1SweepBull(h1) : findH1SweepBear(h1);
     if (!sweep){
       steps.push({name:'H1 sweep', status:'N/A', detail:'no qualifying liquidity sweep yet'});
-      return {dir, steps, status:'Watching', ticket:null, gate, plannedR:null};
+      return {dir, steps, status:'Watching', ticket:null, gate:false, plannedR:null};
     }
     steps.push({name:'H1 sweep', status:'Pass', detail:`swept ${sweep.sweptLevel}, reclaimed same candle`});
 
     const choch = bullish ? findH1ChochBull(h1, sweep.sweepIdx) : findH1ChochBear(h1, sweep.sweepIdx);
     if (!choch){
       steps.push({name:'H1 CHoCH', status:'N/A', detail:'no confirming displacement CHoCH yet'});
-      return {dir, steps, status:'Watching', ticket:null, gate, plannedR:null};
+      return {dir, steps, status:'Watching', ticket:null, gate:false, plannedR:null};
     }
     steps.push({name:'H1 CHoCH', status:'Pass', detail:`closed through ${choch.brokenLevel} on a displacement candle`});
+    // H1 sweep + CHoCH both confirmed from here on — gate is just D1 now.
+    const gate = d1Pass;
 
     if (!m15 || !m15.length){
       steps.push({name:'M15 sweep', status:'N/A', detail:'no M15 data yet'});
@@ -2389,7 +2403,7 @@
     // + manual trade log, not a backtested strategy there either. No
     // walk-forward simulation has been built for it in this app yet (see
     // startBacktestFetch's guard) — it only drives the live ticket here.
-    tdsfc: {label:'Backtestable, unproven', detail:'Mechanical port of the "Top-Down Sweep → CHoCH → FVG" setup: D1 bias, H4 zone + its own sweep/displacement reaction at the zone (per the source methodology\'s own example — unmitigated zone alone used to be treated as enough, now it also has to actually react), H1 liquidity sweep, H1 CHoCH on a displacement candle, M15 sweep + CHoCH (its own reaction, bounded to start after the H1 CHoCH closes — per Step 4, not just an FVG riding on H1\'s confirmation), M15 FVG entry, R>=2 gate. Has its own no-lookahead walk-forward engine (D1/H4/H1 pointer-walked alongside an M15 fill simulation) and is included in Backtest/Batch Scan — but no real evidence has been gathered on it yet. Every rule is literal/testable; treat it as entirely unproven until a real run says otherwise.', cls:'val-thin'}
+    tdsfc: {label:'Backtestable, unproven', detail:'Mechanical port of the "Top-Down Sweep → CHoCH → FVG" setup: D1 bias, H4 zone + its own sweep/displacement reaction at the zone (per the source methodology\'s own example — unmitigated zone alone used to be treated as enough, now it also has to actually react), H1 liquidity sweep, H1 CHoCH on a displacement candle, M15 sweep + CHoCH (its own reaction, bounded to start after the H1 CHoCH closes — per Step 4, not just an FVG riding on H1\'s confirmation), M15 FVG entry, R>=2 gate. GATE itself is currently EXPERIMENTAL — D1 bias AND H1 sweep+CHoCH, with H4 zone/reaction excluded, testing whether H4 was the reason GATE never read ON; it still never blocks the ticket either way. Has its own no-lookahead walk-forward engine (D1/H4/H1 pointer-walked alongside an M15 fill simulation) and is included in Backtest/Batch Scan — but no real evidence has been gathered on it yet. Every rule is literal/testable; treat it as entirely unproven until a real run says otherwise.', cls:'val-thin'}
   };
 
   function strategyLabel(){
@@ -2485,7 +2499,7 @@
             </tr>`).join('');
           const candColor = cand.status==='Valid' ? 'var(--brass)' : cand.status==='Invalid' ? 'var(--steel)' : 'var(--faint)';
           msg = `<div style="width:100%;text-align:left;font-size:12px">
-            <div style="margin-bottom:8px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b style="color:${candColor}">${cand.status}</b>, GATE <b style="color:${cand.gate?'var(--brass)':'var(--steel)'}">${cand.gate?'ON':'OFF'}</b> (D1+H4)</div>
+            <div style="margin-bottom:8px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b style="color:${candColor}">${cand.status}</b>, GATE <b style="color:${cand.gate?'var(--brass)':'var(--steel)'}">${cand.gate?'ON':'OFF'}</b> (D1+H1, experimental — H4 excluded)</div>
             <table style="width:100%;border-collapse:collapse">
               <tbody>${rows}</tbody>
             </table>
@@ -3275,10 +3289,12 @@
         </div>` : ''}
 
         ${meta.strat==='tdsfc' ? (() => {
-          // GATE = D1 bias AND H4 zone both agreeing with the trade direction
-          // (see buildTDSFCCandidateFrom) — it does NOT block a ticket from
-          // firing, only tags it. Splitting stats by it is the actual point:
-          // does requiring that agreement produce better trades, or not?
+          // GATE = D1 bias AND H1 sweep+CHoCH both confirming (see
+          // buildTDSFCCandidateFrom) — currently EXCLUDES H4 zone/reaction,
+          // an explicit experiment testing whether H4 was the reason GATE
+          // never read ON. It does NOT block a ticket from firing, only
+          // tags it. Splitting stats by it is the actual point: does
+          // requiring that agreement produce better trades, or not?
           const gateOn = trades.filter(t=>t.gate===true), gateOff = trades.filter(t=>t.gate===false);
           const gateBlock = (label, subset) => {
             const {n, winRate, avgR} = summarizeClosedTrades(subset, 'tdsfc');
@@ -3299,7 +3315,7 @@
             </div>`;
           };
           return `
-        <h3 style="font-size:12px;color:var(--faint);margin:16px 0 8px">By GATE (D1 bias + H4 zone agreement) — does requiring it actually help?</h3>
+        <h3 style="font-size:12px;color:var(--faint);margin:16px 0 8px">By GATE (D1 bias + H1 sweep/CHoCH — experimental, H4 excluded) — does requiring it actually help?</h3>
         ${gateBlock('GATE ON', gateOn)}
         ${gateBlock('GATE OFF', gateOff)}`;
         })() : ''}
