@@ -283,6 +283,7 @@
       <button data-s="spike_fade" id="btnFade" title="Boom/Crash only — enters against the spike direction right after a spike resolves, exits at 60% of the running mean gap. Backed by real, cost-adjusted evidence on the original 10 Boom/Crash instruments (300–1000 range); the newer 50/150 variants haven't been backtested yet.">Bounded-Time Fade (Boom/Crash)</button>
       <button data-s="fvg" id="btnFvg" title="Any symbol — requires a valid, unmitigated Daily FVG in the trade direction first (the top-down anchor), then a smaller-timeframe FVG nested inside it, backed by an order-block/breaker candle; entry sits at the gap's 50% level on larger gaps. TP1 targets the last closed H4 candle's close (nearer, more reachable than a stale opposing swing), falling back to the swing level when the H4 close isn't on the right side. Redesigned per the TTRADES FVG-entry lesson — no evidence gathered on this exact version yet, and expect far fewer signals than the original looser version.">FVG Confluence</button>
       <button data-s="tdsfc" id="btnTDSFC" title="Any symbol — fixed D1→H4→H1→M15 cascade, independent of the timeframe strip above: D1 bias, H4 unmitigated zone + its own sweep/displacement reaction at the zone, H1 liquidity sweep + CHoCH on a displacement candle, M15's own liquidity sweep + CHoCH (starting after H1's CHoCH closes), M15 FVG entry, R≥2. Ported from Structure Ledger's TD-SFC tab, H4's reaction and M15's own sweep+CHoCH added per the source methodology's own examples/Step 4. Backtestable (Run Backtest/Batch Scan always fetch D1/H4/H1/M15 regardless of the timeframe strip) — no real evidence gathered yet, treat as unproven.">TD-SFC (Sweep→CHoCH→FVG)</button>
+      <button data-s="crt" id="btnCRT" title="Any symbol — fixed D1→M10 cascade, independent of the timeframe strip above: D1 bias via either a 3-candle CRT (range candle, sweep+reclaim candle, continuation candle) or a 3-candle Engulfing (engulfed, engulfing, continuation) — either is sufficient. M10 then needs its own structure shift (displacement break of a recent M10 swing) confirming the same direction, entry on a retracement into the FVG that shift leaves behind, R≥2. TP1 = the D1 range's 50% midpoint, TP2 = the range's opposite boundary. Fully independent of TD-SFC — no shared logic or constants. Backtestable (Run Backtest/Batch Scan always fetch D1/M10) — brand new, no real evidence gathered yet, treat as unproven.">CRT + Engulfing (D1→M10)</button>
     </div>
     <select id="btDepth" title="How far back to fetch (paginates for real depth)">
       <option value="1">~7 months</option>
@@ -385,15 +386,16 @@
   // though neither is in the visible strip below — Bounded-Time Fade/Late-
   // Cycle Entry depend on candlesByTf[60] directly, and Silver Bullet (ICT)
   // depends on candlesByTf[300] directly, regardless of what the strip shows.
-  const FETCH_TFS = [60,300,900,3600,14400,86400];
+  // 600 (10m) is the same kind of addition, for CRT's M10 confirmation leg.
+  const FETCH_TFS = [60,300,600,900,3600,14400,86400];
   // What's shown in the MTF strip and selectable (by clicking a cell) as
   // curTf for Mean Reversion/Grind Pullback.
   const TFS = [900,3600,14400,86400,WEEK_TF];
-  const TF_LABELS = {60:'1m',300:'5m',900:'15m',3600:'1H',14400:'4H',86400:'D1',[WEEK_TF]:'1W'};
+  const TF_LABELS = {60:'1m',300:'5m',600:'10m',900:'15m',3600:'1H',14400:'4H',86400:'D1',[WEEK_TF]:'1W'};
   let ws, curSym = document.getElementById('symbol').value, curTf = WEEK_TF, curStrategy = 'meanrev';
   let pendingEABacktest = {};
   let lastUpdateTime = null;
-  let candlesByTf = {60:[],300:[],900:[],3600:[],14400:[],86400:[],[WEEK_TF]:[]};
+  let candlesByTf = {60:[],300:[],600:[],900:[],3600:[],14400:[],86400:[],[WEEK_TF]:[]};
   let pipDecimals = {};
   let disclosedKey = null;
   const MAXC = 220;
@@ -518,7 +520,7 @@
   }
 
   function subscribeAll(){
-    candlesByTf = {60:[],300:[],900:[],3600:[],14400:[],86400:[],[WEEK_TF]:[]};
+    candlesByTf = {60:[],300:[],600:[],900:[],3600:[],14400:[],86400:[],[WEEK_TF]:[]};
     disclosedKey = null;
     lastUpdateTime = null;
     ws.send(JSON.stringify({forget_all:'candles'}));
@@ -2385,6 +2387,254 @@
     return lastTDSFCCandidate.status==='Valid' ? lastTDSFCCandidate.ticket : null;
   }
 
+  // ---------------------------------------------------------------------
+  // CRT (Candle Range Theory) + D1 Engulfing — the 5th strategy, entirely
+  // independent of TD-SFC (its own constants, its own detector functions,
+  // nothing shared beyond the generic primitives every strategy already
+  // reuses — findLastSwingHigh/Low, isDisplacementCandle, computeATR,
+  // computeFVGs, validateTicket). D1 validates bias via EITHER a 3-candle
+  // CRT (range candle -> sweep+reclaim candle -> continuation candle) OR a
+  // 3-candle Engulfing (engulfed -> engulfing -> continuation) — either is
+  // sufficient, not both. M10 then needs its own structure shift (a
+  // displacement break of a recent M10 swing — not a second sweep, since
+  // research on CRT is consistent that a bare touch/close-back-inside
+  // without an actual structure shift isn't real confirmation) within
+  // CRT_CHOCH_WINDOW bars of D1 validating, and entry sits on a
+  // retracement into the FVG that structure-shift candle leaves behind —
+  // same "shift findable, then FVG entry" shape TD-SFC uses at H1/M15,
+  // just D1->M10 directly instead of a four-timeframe cascade.
+  let CRT_DISP_MULT = 1.5;        // displacement body >= mult x ATR(14) on M10
+  let CRT_CHOCH_WINDOW = 20;      // M10 structure shift must occur within this many M10 bars of D1 confirming
+  let CRT_SL_ATR_MULT = 0.1;      // stop = D1 invalidation extreme -/+ mult x ATR(14) on M10
+  let CRT_MIN_R = 2;              // skip the setup if planned R falls short of this
+  let CRT_INVALIDATION_BARS = 40; // cancel if this many M10 bars pass with no fill (~6.7h — a comparable window to TD-SFC's 20 M15 bars/5h, scaled for M10's faster bar rate)
+
+  // d1Extreme is the price beyond which the D1 read itself is wrong — the
+  // CRT branch's sweep wick, or the Engulfing branch's combined two-candle
+  // extreme — used for stop placement, never just "a bit below entry."
+  function findD1CRTBull(d1){
+    const n = d1.length; if (n < 3) return null;
+    const i = n-1;
+    const c1 = d1[i-2], c2 = d1[i-1], c3 = d1[i];
+    const sweeps = c2.low < c1.low && c2.close > c1.low && c2.close <= c1.high;
+    if (!sweeps) return null;
+    if (!(c3.close > c2.close)) return null; // candle 3: confirms by continuing further
+    return { c1Idx:i-2, c2Idx:i-1, c3Idx:i, pattern:'crt',
+      rangeHigh:c1.high, rangeLow:c1.low, rangeMid:(c1.high+c1.low)/2, d1Extreme:c2.low };
+  }
+  function findD1CRTBear(d1){
+    const n = d1.length; if (n < 3) return null;
+    const i = n-1;
+    const c1 = d1[i-2], c2 = d1[i-1], c3 = d1[i];
+    const sweeps = c2.high > c1.high && c2.close < c1.high && c2.close >= c1.low;
+    if (!sweeps) return null;
+    if (!(c3.close < c2.close)) return null;
+    return { c1Idx:i-2, c2Idx:i-1, c3Idx:i, pattern:'crt',
+      rangeHigh:c1.high, rangeLow:c1.low, rangeMid:(c1.high+c1.low)/2, d1Extreme:c2.high };
+  }
+  // Engulfing has no natural "range" the way CRT does — the engulfing
+  // candle's own high/low stand in as the key levels (it's the candle that
+  // actually defines the reversal zone), and the combined two-candle
+  // extreme (whichever of the two wicks furthest) stands in for d1Extreme.
+  function findD1EngulfingBull(d1){
+    const n = d1.length; if (n < 3) return null;
+    const i = n-1;
+    const c1 = d1[i-2], c2 = d1[i-1], c3 = d1[i];
+    const c1Top = Math.max(c1.open,c1.close), c1Bot = Math.min(c1.open,c1.close);
+    const engulfs = c2.close > c2.open && c2.open <= c1Bot && c2.close >= c1Top;
+    if (!engulfs) return null;
+    if (!(c3.close > c2.high)) return null; // candle 3: confirms by closing beyond candle 2's extreme
+    return { c1Idx:i-2, c2Idx:i-1, c3Idx:i, pattern:'engulfing',
+      rangeHigh:c2.high, rangeLow:c2.low, rangeMid:(c2.high+c2.low)/2, d1Extreme:Math.min(c1.low,c2.low) };
+  }
+  function findD1EngulfingBear(d1){
+    const n = d1.length; if (n < 3) return null;
+    const i = n-1;
+    const c1 = d1[i-2], c2 = d1[i-1], c3 = d1[i];
+    const c1Top = Math.max(c1.open,c1.close), c1Bot = Math.min(c1.open,c1.close);
+    const engulfs = c2.close < c2.open && c2.open >= c1Top && c2.close <= c1Bot;
+    if (!engulfs) return null;
+    if (!(c3.close < c2.low)) return null;
+    return { c1Idx:i-2, c2Idx:i-1, c3Idx:i, pattern:'engulfing',
+      rangeHigh:c2.high, rangeLow:c2.low, rangeMid:(c2.high+c2.low)/2, d1Extreme:Math.max(c1.high,c2.high) };
+  }
+  // CRT checked first, Engulfing as fallback — arbitrary but deterministic
+  // precedence, doesn't matter which "wins" since D1 only needs ONE of
+  // them to validate (this is an OR gate, not a ranking).
+  function findD1Validation(d1, dir){
+    if (!d1 || d1.length < 3) return null;
+    const crt = dir==='bull' ? findD1CRTBull(d1) : findD1CRTBear(d1);
+    if (crt) return crt;
+    return dir==='bull' ? findD1EngulfingBull(d1) : findD1EngulfingBear(d1);
+  }
+  function findM10StructureShiftBull(m10, floorEpoch){
+    const lb = 2;
+    const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
+    if (floorIdx < 0) return null;
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CHOCH_WINDOW);
+    for (let i=floorIdx; i<=ceil; i++){
+      const swingIdx = findLastSwingHigh(m10, lb, i-1);
+      if (swingIdx < 0) continue;
+      const level = m10[swingIdx].high;
+      if (m10[i].close > level && isDisplacementCandle(m10, i, CRT_DISP_MULT, true)) return { shiftIdx:i, brokenLevel:level };
+    }
+    return null;
+  }
+  function findM10StructureShiftBear(m10, floorEpoch){
+    const lb = 2;
+    const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
+    if (floorIdx < 0) return null;
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CHOCH_WINDOW);
+    for (let i=floorIdx; i<=ceil; i++){
+      const swingIdx = findLastSwingLow(m10, lb, i-1);
+      if (swingIdx < 0) continue;
+      const level = m10[swingIdx].low;
+      if (m10[i].close < level && isDisplacementCandle(m10, i, CRT_DISP_MULT, false)) return { shiftIdx:i, brokenLevel:level };
+    }
+    return null;
+  }
+  function findCRTEntryFVG(m10, dir, afterEpoch){
+    const fvgs = computeFVGs(m10);
+    const bullish = dir==='bull';
+    const candidates = fvgs.filter(g => g.direction===dir && !g.mitigated
+      && m10[g.end].epoch >= afterEpoch
+      && isDisplacementCandle(m10, g.start+1, CRT_DISP_MULT, bullish));
+    if (!candidates.length) return null;
+    return candidates[candidates.length-1];
+  }
+  function computeCRTEntry(fvg, dir){
+    const height = fvg.top - fvg.bottom;
+    return dir==='bull' ? fvg.top - 0.5*height : fvg.bottom + 0.5*height; // 50% retracement into the gap
+  }
+  // Same shape as checkTDInvalidation — filled/broken-level/mitigated/
+  // timed-out, just against CRT's own shift level and bar cap.
+  function checkCRTInvalidation(m10, dir, shift, fvg, entry){
+    for (let i=fvg.end+1; i<m10.length; i++){
+      const c = m10[i];
+      const filled = dir==='bull' ? c.low <= entry : c.high >= entry;
+      if (filled) return null;
+      const shiftBreach = dir==='bull' ? c.close < shift.brokenLevel : c.close > shift.brokenLevel;
+      if (shiftBreach) return `closed back through the broken level (${shift.brokenLevel}) before fill`;
+    }
+    if (fvg.mitigated) return 'FVG fully closed through before fill';
+    const barsSince = (m10.length-1) - fvg.end;
+    if (barsSince >= CRT_INVALIDATION_BARS) return `${barsSince} M10 candles passed with no fill (limit ${CRT_INVALIDATION_BARS})`;
+    return null;
+  }
+  // Runs the full D1->M10 chain for one direction. Same return shape as
+  // buildTDSFCCandidateFrom (steps/status/ticket/plannedR) — no `gate`
+  // field, since CRT has no GATE concept (nothing here is informational-
+  // only; every step either blocks the ticket or doesn't exist yet).
+  function buildCRTCandidateFrom(d1, m10, dir){
+    const steps = [];
+    const bullish = dir==='bull';
+
+    const d1v = findD1Validation(d1, dir);
+    if (!d1v){
+      steps.push({name:'D1 Engulfing/CRT', status:'N/A', detail:'no valid 3-candle Engulfing or CRT on D1 yet'});
+      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
+    }
+    steps.push({name:'D1 Engulfing/CRT', status:'Pass',
+      detail: d1v.pattern==='crt'
+        ? `CRT: range [${d1v.rangeLow}, ${d1v.rangeHigh}] swept and reclaimed, confirmed`
+        : `Engulfing: candle engulfed, confirmed with continuation beyond the engulfing candle's extreme`});
+
+    if (!m10 || !m10.length){
+      steps.push({name:'M10 structure shift', status:'N/A', detail:'no M10 data yet'});
+      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
+    }
+    const d1ConfirmEpoch = d1[d1v.c3Idx].epoch + 86400; // after D1's confirmation candle closes
+    const shift = bullish ? findM10StructureShiftBull(m10, d1ConfirmEpoch) : findM10StructureShiftBear(m10, d1ConfirmEpoch);
+    if (!shift){
+      steps.push({name:'M10 structure shift', status:'N/A', detail:'no confirming M10 displacement break yet'});
+      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
+    }
+    steps.push({name:'M10 structure shift', status:'Pass', detail:`closed through ${shift.brokenLevel} on a displacement candle`});
+
+    const shiftEpoch = m10[shift.shiftIdx].epoch;
+    const fvg = findCRTEntryFVG(m10, dir, shiftEpoch + 600);
+    if (!fvg){
+      steps.push({name:'M10 FVG', status:'N/A', detail:'no qualifying FVG formed after the structure shift yet'});
+      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
+    }
+    steps.push({name:'M10 FVG', status:'Pass', detail:`gap [${fvg.bottom.toFixed(5)}, ${fvg.top.toFixed(5)}]`});
+
+    const entry = computeCRTEntry(fvg, dir);
+    const atrM10 = computeATR(m10, m10.length-1, 14);
+    if (!atrM10){
+      steps.push({name:`R >= ${CRT_MIN_R}`, status:'N/A', detail:'not enough M10 history for ATR(14) yet'});
+      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
+    }
+    const sl = bullish ? d1v.d1Extreme - CRT_SL_ATR_MULT*atrM10 : d1v.d1Extreme + CRT_SL_ATR_MULT*atrM10;
+    const tp1 = d1v.rangeMid;
+    const tp2 = bullish ? d1v.rangeHigh : d1v.rangeLow;
+    // A fast M10 move can outrun a single D1 candle's range — if the entry
+    // has already passed the 50% midpoint, tp1 sits behind price, which
+    // would otherwise fail silently inside validateTicket's ordering check
+    // (entry < tp1 < tp2) with a confusing R number and no visible reason.
+    // Surface it as its own step instead.
+    const midStillAhead = bullish ? tp1 > entry : tp1 < entry;
+    if (!midStillAhead){
+      steps.push({name:'D1 range ahead of entry', status:'Fail', detail:`M10 entry (${entry.toFixed(5)}) already passed the D1 range's 50% midpoint (${tp1}) — the range is no longer a usable target`});
+      return {dir, steps, status:'Invalid', ticket:null, plannedR:null};
+    }
+    const risk = Math.abs(entry-sl);
+    const plannedR = risk ? Math.abs(tp1-entry)/risk : 0;
+    const rr2 = risk ? Math.abs(tp2-entry)/risk : 0;
+    const rPass = plannedR >= CRT_MIN_R;
+    steps.push({name:`R >= ${CRT_MIN_R}`, status: rPass?'Pass':'Fail', detail:`planned R = ${plannedR.toFixed(2)} (target ${tp1}, SL ${sl.toFixed(5)})`});
+    if (!rPass) return {dir, steps, status:'Invalid', ticket:null, plannedR};
+
+    const invalidReason = checkCRTInvalidation(m10, dir, shift, fvg, entry);
+    const d = decimalsFor(curSym);
+    const ticket = validateTicket({
+      dir, label:'CRT', entry, sl, tp1, tp2, rr1: plannedR, rr2, decimals: d,
+      key: `crt|${curSym}|${dir}|${fvg.start}|${fvg.end}`
+    });
+    if (invalidReason || !ticket) return {dir, steps, status:'Invalid', ticket:null, plannedR, invalidReason};
+    return {dir, steps, status:'Valid', ticket, plannedR};
+  }
+  // Live wrapper — reads the always-subscribed candlesByTf buckets directly.
+  function buildCRTCandidate(dir){
+    return buildCRTCandidateFrom(candlesByTf[86400], candlesByTf[600], dir);
+  }
+  let lastCRTCandidate = null;
+  function buildCRTTicket(){
+    const bull = buildCRTCandidate('bull');
+    const bear = buildCRTCandidate('bear');
+    const depth = cand => cand.steps.filter(s=>s.status!=='N/A').length;
+    lastCRTCandidate = (depth(bull) >= depth(bear)) ? bull : bear;
+    return lastCRTCandidate.status==='Valid' ? lastCRTCandidate.ticket : null;
+  }
+  // Same shape as simulateTDSFCBacktest: rolling MAXC-window walk-forward
+  // on M10, D1 pointer-advanced alongside (no-lookahead — D1 only ever
+  // sees bars that have actually closed by the current M10 bar's time).
+  function simulateCRTBacktest(m10hist, d1hist){
+    const WINDOW = MAXC;
+    let lastKey = null;
+    const trades = [];
+    let neverFilled = 0;
+    let d1ptr = -1;
+    for (let i=30; i<m10hist.length-1; i++){
+      const barTime = m10hist[i].epoch;
+      while (d1ptr+1 < d1hist.length && d1hist[d1ptr+1].epoch + 86400 <= barTime) d1ptr++;
+      if (d1ptr < 0) continue;
+      const m10Windowed = m10hist.slice(Math.max(0, i-WINDOW+1), i+1);
+      const d1Slice = d1hist.slice(Math.max(0, d1ptr-120), d1ptr+1);
+      const bull = buildCRTCandidateFrom(d1Slice, m10Windowed, 'bull');
+      const cand = bull.status==='Valid' ? bull : buildCRTCandidateFrom(d1Slice, m10Windowed, 'bear');
+      if (cand.status !== 'Valid') continue;
+      const ticket = cand.ticket;
+      if (ticket.key === lastKey) continue;
+      lastKey = ticket.key;
+      const outcome = simulateSmcTrade(m10hist, i+1, ticket);
+      if (outcome.result === 'never filled'){ neverFilled++; continue; }
+      trades.push(Object.assign({index:i}, ticket, outcome));
+    }
+    lastBacktestNeverFilled = neverFilled;
+    return trades;
+  }
+
   // meanrev/trend reflect the original broad batch-scan result (1H, all 38
   // instruments, thousands of episodes) plus what later, more targeted
   // scans this project ran actually found — a broad scan missing a narrow
@@ -2412,18 +2662,21 @@
     // + manual trade log, not a backtested strategy there either. No
     // walk-forward simulation has been built for it in this app yet (see
     // startBacktestFetch's guard) — it only drives the live ticket here.
-    tdsfc: {label:'Backtestable, unproven', detail:'Mechanical port of the "Top-Down Sweep → CHoCH → FVG" setup: D1 bias, H4 zone + its own sweep/displacement reaction at the zone (per the source methodology\'s own example — unmitigated zone alone used to be treated as enough, now it also has to actually react), H1 liquidity sweep, H1 CHoCH on a displacement candle, M15 sweep + CHoCH (its own reaction, bounded to start after the H1 CHoCH closes — per Step 4, not just an FVG riding on H1\'s confirmation), M15 FVG entry, R>=2 gate. GATE itself is currently EXPERIMENTAL — D1 bias AND H1 sweep+CHoCH, with H4 zone/reaction excluded, testing whether H4 was the reason GATE never read ON; it still never blocks the ticket either way. Has its own no-lookahead walk-forward engine (D1/H4/H1 pointer-walked alongside an M15 fill simulation) and is included in Backtest/Batch Scan — but no real evidence has been gathered on it yet. Every rule is literal/testable; treat it as entirely unproven until a real run says otherwise.', cls:'val-thin'}
+    tdsfc: {label:'Backtestable, unproven', detail:'Mechanical port of the "Top-Down Sweep → CHoCH → FVG" setup: D1 bias, H4 zone + its own sweep/displacement reaction at the zone (per the source methodology\'s own example — unmitigated zone alone used to be treated as enough, now it also has to actually react), H1 liquidity sweep, H1 CHoCH on a displacement candle, M15 sweep + CHoCH (its own reaction, bounded to start after the H1 CHoCH closes — per Step 4, not just an FVG riding on H1\'s confirmation), M15 FVG entry, R>=2 gate. GATE itself is currently EXPERIMENTAL — D1 bias AND H1 sweep+CHoCH, with H4 zone/reaction excluded, testing whether H4 was the reason GATE never read ON; it still never blocks the ticket either way. Has its own no-lookahead walk-forward engine (D1/H4/H1 pointer-walked alongside an M15 fill simulation) and is included in Backtest/Batch Scan — but no real evidence has been gathered on it yet. Every rule is literal/testable; treat it as entirely unproven until a real run says otherwise.', cls:'val-thin'},
+    crt: {label:'Backtestable, brand new, unproven', detail:'D1 bias via either a 3-candle CRT (range/sweep+reclaim/continuation) or a 3-candle Engulfing (engulfed/engulfing/continuation) — either is sufficient. M10 confirms with its own structure shift (displacement break of a recent M10 swing, not a second sweep) within a bounded window, entry on a retracement into the FVG that shift leaves behind, R>=2 gate. TP1 = D1 range 50% midpoint, TP2 = the range\'s opposite boundary. Has its own no-lookahead walk-forward engine (D1 pointer-walked alongside an M10 fill simulation) and is included in Backtest/Batch Scan — assembled from general CRT/Engulfing trading convention, no combined "CRT+Engulfing" system exists in any source, and no real evidence has been gathered yet. Treat as entirely unproven.', cls:'val-thin'}
   };
 
   function strategyLabel(){
     if (curStrategy==='meanrev') return 'Mean Reversion (Bollinger/RSI2)';
     if (curStrategy==='spike_fade') return 'Bounded-Time Fade (Boom/Crash)';
     if (curStrategy==='tdsfc') return 'Top-Down Sweep → CHoCH → FVG (TD-SFC)';
+    if (curStrategy==='crt') return 'CRT + Engulfing (D1→M10)';
     return 'FVG Confluence';
   }
   function effectiveTfLabel(){
     if (curStrategy==='spike_fade') return '1m (fixed)';
     if (curStrategy==='tdsfc') return 'D1→H4→H1→M15 (fixed)';
+    if (curStrategy==='crt') return 'D1→M10 (fixed)';
     return TF_LABELS[curTf];
   }
 
@@ -2511,6 +2764,25 @@
           const gateDescLive = requireH4GateLive ? 'D1+H4+H1, H4 required' : 'D1+H1, experimental — H4 excluded';
           msg = `<div style="width:100%;text-align:left;font-size:12px">
             <div style="margin-bottom:8px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b style="color:${candColor}">${cand.status}</b>, GATE <b style="color:${cand.gate?'var(--brass)':'var(--steel)'}">${cand.gate?'ON':'OFF'}</b> (${gateDescLive})</div>
+            <table style="width:100%;border-collapse:collapse">
+              <tbody>${rows}</tbody>
+            </table>
+            ${cand.invalidReason ? `<div style="margin-top:8px;color:var(--steel)">Invalidated: ${cand.invalidReason}</div>` : ''}
+          </div>`;
+        }
+      } else if (curStrategy === 'crt'){
+        const cand = lastCRTCandidate;
+        if (!cand) msg = 'Reading structure…';
+        else {
+          const statusColor = s => s==='Pass' ? 'var(--brass)' : s==='Fail' ? 'var(--steel)' : 'var(--faint)';
+          const rows = cand.steps.map(s => `<tr>
+              <td style="padding:5px 8px 5px 0;white-space:nowrap;color:var(--faint)">${s.name}</td>
+              <td style="padding:5px 8px;white-space:nowrap;font-weight:700;color:${statusColor(s.status)}">${s.status}</td>
+              <td style="padding:5px 0;color:var(--text)">${s.detail}</td>
+            </tr>`).join('');
+          const candColor = cand.status==='Valid' ? 'var(--brass)' : cand.status==='Invalid' ? 'var(--steel)' : 'var(--faint)';
+          msg = `<div style="width:100%;text-align:left;font-size:12px">
+            <div style="margin-bottom:8px">${cand.dir==='bull'?'Bullish':'Bearish'} candidate — status <b style="color:${candColor}">${cand.status}</b></div>
             <table style="width:100%;border-collapse:collapse">
               <tbody>${rows}</tbody>
             </table>
@@ -2708,12 +2980,14 @@
     const fadeResult = buildSpikeFadeTicketLive(candlesByTf[60], curSym);
     const fvgTicket = buildFVGTicket(candles, swings, structure, fvgs, curTf, lastClosedH4(), candlesByTf[86400], false);
     const tdsfcTicket = buildTDSFCTicket();
+    const crtTicket = buildCRTTicket();
 
     const cells = [
       {key:'meanrev', label:'Mean Reversion', ticket:mrTicket, diag:mrDiag},
       {key:'spike_fade', label:'Bounded-Time Fade', ticket: fadeResult.phase==='entry' ? fadeResult : null, fadeStatus: fadeResult},
       {key:'fvg', label:'FVG Confluence', ticket:fvgTicket},
-      {key:'tdsfc', label:'TD-SFC', ticket:tdsfcTicket, tdCand:lastTDSFCCandidate}
+      {key:'tdsfc', label:'TD-SFC', ticket:tdsfcTicket, tdCand:lastTDSFCCandidate},
+      {key:'crt', label:'CRT', ticket:crtTicket, tdCand:lastCRTCandidate}
     ];
     strip.innerHTML = cells.map(cell => {
       let biasLabel = 'idle', biasClass = 'neutral';
@@ -2723,7 +2997,7 @@
         const p = cell.fadeStatus.phase;
         biasLabel = p==='not_applicable' ? 'n/a (not Boom/Crash)' : p==='insufficient' ? 'insufficient data' : p==='grinding' ? 'grinding' : p==='exit_zone' ? 'exit zone' : 'idle';
       }
-      else if (cell.key==='tdsfc' && cell.tdCand){ biasLabel = cell.tdCand.status.toLowerCase(); biasClass='neutral'; }
+      else if ((cell.key==='tdsfc' || cell.key==='crt') && cell.tdCand){ biasLabel = cell.tdCand.status.toLowerCase(); biasClass='neutral'; }
       return `<div class="mtf-cell ${curStrategy===cell.key?'active':''}" data-strat="${cell.key}" style="cursor:pointer">
         <div class="tf">${cell.label}</div>
         <div class="bias ${biasClass}">${biasLabel}</div>
@@ -2816,6 +3090,7 @@
       return r.phase === 'entry' ? r : null;
     }
     if (strat === 'tdsfc') return buildTDSFCTicket();
+    if (strat === 'crt') return buildCRTTicket();
     if (strat === 'fvg'){
       const c = candlesByTf[tf];
       if (!c || c.length < 20) return null;
@@ -2832,7 +3107,7 @@
   function fireNotification(strat, tf, ticket){
     const bias = ticket.dir === 'bull' ? 'Bullish' : 'Bearish';
     const stratLbl = strategyLabelFor(strat);
-    const tfLbl = tf ? TF_LABELS[tf] : (strat==='tdsfc' ? 'M15' : '1m');
+    const tfLbl = tf ? TF_LABELS[tf] : (strat==='tdsfc' ? 'M15' : strat==='crt' ? 'M10' : '1m');
     const body = strat==='spike_fade'
       ? `${$('symbol').selectedOptions[0].text}\nEntry ${ticket.entry.toFixed(ticket.decimals)}  SL ${ticket.sl.toFixed(ticket.decimals)}\nExit by ~${ticket.exitAtMin.toFixed(0)}m (mean gap ≈${ticket.meanGapMin.toFixed(0)}m) — no fixed price target`
       : `${$('symbol').selectedOptions[0].text}\nEntry ${ticket.entry.toFixed(ticket.decimals)}  SL ${ticket.sl.toFixed(ticket.decimals)}\nTP1 ${ticket.tp1.toFixed(ticket.decimals)}  TP2 ${ticket.tp2.toFixed(ticket.decimals)}`;
@@ -2850,7 +3125,7 @@
   function checkHTFNotifications(){
     if (!notifyEnabled || Notification.permission !== 'granted') return;
     const strat = curStrategy;
-    const tf = (strat === 'spike_fade' || strat === 'tdsfc') ? null : curTf;
+    const tf = (strat === 'spike_fade' || strat === 'tdsfc' || strat === 'crt') ? null : curTf;
     const ticket = buildTicketForNotify(strat, tf);
     if (!ticket) return;
     const key = tf || 'single';
@@ -2903,6 +3178,11 @@
       // first in renderAll) and cached in lastTDSFCCandidate — no need to
       // re-run the whole D1/H4/H1/M15 chain a second time per render.
       ticket = lastTDSFCCandidate && lastTDSFCCandidate.status==='Valid' ? lastTDSFCCandidate.ticket : null;
+    } else if (curStrategy === 'crt'){
+      // Already computed by renderStrategyStrip just above (it always runs
+      // first in renderAll) and cached in lastCRTCandidate — no need to
+      // re-run the whole D1/M10 chain a second time per render.
+      ticket = lastCRTCandidate && lastCRTCandidate.status==='Valid' ? lastCRTCandidate.ticket : null;
     } else { // fvg
       const requireHtfBias = !!($('htfFilter') && $('htfFilter').checked);
       ticket = buildFVGTicket(candles, swings, structure, fvgs, curTf, lastClosedH4(), candlesByTf[86400], requireHtfBias);
@@ -3102,7 +3382,8 @@
       : meta.strat==='spike_fade' ? 'Bounded_Time_Fade'
       : meta.strat==='spike_late' ? 'Late_Cycle_Entry'
       : meta.strat==='fvg' ? 'FVG_Confluence'
-      : meta.strat==='tdsfc' ? 'TD_SFC' : meta.strat;
+      : meta.strat==='tdsfc' ? 'TD_SFC'
+      : meta.strat==='crt' ? 'CRT_Engulfing' : meta.strat;
     const tfPart = TF_LABELS[meta.tf];
     const header = ['bar_index','date','direction','label','entry','sl','tp1','tp2','rr1','rr2','result','R','gate'];
     const rows = lastBacktestTrades.map(t => [
@@ -3262,7 +3543,8 @@
       : meta.strat==='spike_fade' ? 'Bounded-Time Fade'
       : meta.strat==='spike_late' ? 'Late-Cycle Entry'
       : meta.strat==='fvg' ? 'FVG Confluence'
-      : meta.strat==='tdsfc' ? 'TD-SFC' : meta.strat;
+      : meta.strat==='tdsfc' ? 'TD-SFC'
+      : meta.strat==='crt' ? 'CRT + Engulfing' : meta.strat;
     const tfLabel = TF_LABELS[meta.tf];
     const dateRange = hist.length ? `${fmtDate(hist[0].epoch)} → ${fmtDate(hist[hist.length-1].epoch)}` : '';
 
@@ -3449,6 +3731,17 @@
       }, 30);
       return;
     }
+    if (bucket.kind === 'crt' && bucket.data && bucket.daily){
+      if (!bucket.onComplete) $('backtestslot').innerHTML = `<div class="btpanel"><div class="btloading">Running walk-forward across ${bucket.data.length} M10 bars (D1 pointer-walked alongside)…</div></div>`;
+      setTimeout(() => {
+        const trades = simulateCRTBacktest(bucket.data, bucket.daily);
+        const meta = {purpose:'backtest', sym:bucket.sym, tf:bucket.tf, strat:bucket.strat};
+        if (bucket.onComplete) bucket.onComplete(trades, bucket.data, meta);
+        else renderBacktestResults(trades, bucket.data, meta);
+        delete pendingEABacktest[runId];
+      }, 30);
+      return;
+    }
     if (bucket.kind === 'single' && bucket.data && (!bucket.wantHtf || bucket.htf) && (!bucket.wantDaily || bucket.daily)){
       if (!bucket.onComplete) $('backtestslot').innerHTML = `<div class="btpanel"><div class="btloading">Running walk-forward across ${bucket.data.length} ${TF_LABELS[bucket.tf]} bars…</div></div>`;
       setTimeout(() => {
@@ -3510,6 +3803,21 @@
       requestHistoryPage(sym, 3600, 5000, 'latest', {runId, part:'h1', pageIndex:0, pagesWanted:h1Depth});
       const htfDepth = Math.min(60, Math.ceil(rawDepth * (3600 / 14400)) || 1);
       requestHistoryPage(sym, 14400, 1300, 'latest', {runId, part:'htf', pageIndex:0, pagesWanted:htfDepth});
+      const dailyDepth = Math.min(60, Math.ceil(rawDepth * (3600 / 86400)) || 1);
+      requestHistoryPage(sym, 86400, 1000, 'latest', {runId, part:'daily', pageIndex:0, pagesWanted:dailyDepth});
+      return runId;
+    }
+    // CRT's cascade is fixed D1->M10, independent of whatever tf the
+    // timeframe strip has selected (same as live — see buildCRTCandidate).
+    // Its own kind ('crt', not 'single') because it needs 2 legs instead of
+    // the generic single-tf(+htf+daily) shape every other strategy uses.
+    if (strat === 'crt'){
+      const rawDepth = Number($('btDepth').value);
+      const m10Depth = Math.min(60, Math.ceil(rawDepth * (3600 / 600)));
+      if (!onComplete) $('backtestslot').innerHTML = `<div class="btpanel"><div class="btloading">Fetching ${m10Depth} page(s) of M10 history for ${symbolLabel(sym)} (plus D1 for the CRT/Engulfing chain)…</div></div>`;
+      const runId = 'crt' + Date.now() + Math.random().toString(36).slice(2,7);
+      pendingEABacktest[runId] = {kind:'crt', sym, strat, tf:600, data_pages:[], daily_pages:[], onComplete};
+      requestHistoryPage(sym, 600, 5000, 'latest', {runId, part:'data', pageIndex:0, pagesWanted:m10Depth});
       const dailyDepth = Math.min(60, Math.ceil(rawDepth * (3600 / 86400)) || 1);
       requestHistoryPage(sym, 86400, 1000, 'latest', {runId, part:'daily', pageIndex:0, pagesWanted:dailyDepth});
       return runId;
@@ -3593,7 +3901,7 @@
   function strategyLabelFor(s){
     return s==='meanrev' ? 'Mean Reversion'
       : s==='spike_late' ? 'Late-Cycle Entry' : s==='spike_fade' ? 'Bounded-Time Fade'
-      : s==='tdsfc' ? 'TD-SFC' : 'FVG Confluence';
+      : s==='tdsfc' ? 'TD-SFC' : s==='crt' ? 'CRT + Engulfing' : 'FVG Confluence';
   }
   let batchQueue = [], batchResults = [], batchRunning = false, batchStopRequested = false;
   // Frozen once per batch run (see runBatchScan) rather than read live from
@@ -3696,7 +4004,7 @@
     // still supports it directly if ever needed again. Mean Reversion, FVG
     // Confluence and TD-SFC run on every symbol, per their original design.
     const stratDefs = [['meanrev','Mean Reversion'],['spike_fade','Bounded-Time Fade'],
-      ['fvg','FVG Confluence'],['tdsfc','TD-SFC']];
+      ['fvg','FVG Confluence'],['tdsfc','TD-SFC'],['crt','CRT + Engulfing']];
     $('batchStratChecks').innerHTML = stratDefs.map(([v,l]) => `<label><input type="checkbox" class="batchStrat" value="${v}" checked> ${l}</label>`).join('');
     const opts = Array.from(document.querySelectorAll('#symbol option'));
     // The #symbol dropdown now spans Boom/Crash, Forex/Metals, Volatility
@@ -3875,9 +4183,10 @@
       // its early "return null" without calling onComplete would silently
       // stall the whole batch loop rather than just skipping one row.
       if ((strat==='meanrev' || strat==='fvg') && curTf===WEEK_TF) continue;
-      // TD-SFC's tf is always fixed at M15 (see startBacktestFetch) —
-      // independent of whatever the timeframe strip is set to.
-      const tf = isSpike ? 60 : strat==='tdsfc' ? 900 : curTf;
+      // TD-SFC's tf is always fixed at M15, CRT's at M10 (see
+      // startBacktestFetch) — independent of whatever the timeframe strip
+      // is set to.
+      const tf = isSpike ? 60 : strat==='tdsfc' ? 900 : strat==='crt' ? 600 : curTf;
       batchQueue.push({sym, strat, tf, key: sym+'|'+strat});
     }
     batchResults = [];
@@ -3916,11 +4225,12 @@
   $('btnFade').addEventListener('click', () => { setStrategy('spike_fade'); });
   $('btnFvg').addEventListener('click', () => { setStrategy('fvg'); });
   $('btnTDSFC').addEventListener('click', () => { setStrategy('tdsfc'); });
+  $('btnCRT').addEventListener('click', () => { setStrategy('crt'); });
   $('htfFilter').addEventListener('change', renderAll);
   $('tdsfcRequireH4').addEventListener('change', renderAll);
 
   const STRATEGY_BUTTON_MAP = [['btnMR','meanrev'],['btnFade','spike_fade'],
-    ['btnFvg','fvg'],['btnTDSFC','tdsfc']];
+    ['btnFvg','fvg'],['btnTDSFC','tdsfc'],['btnCRT','crt']];
 
   function setStrategy(s){
     curStrategy = s;
