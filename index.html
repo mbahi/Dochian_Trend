@@ -283,7 +283,7 @@
       <button data-s="spike_fade" id="btnFade" title="Boom/Crash only — enters against the spike direction right after a spike resolves, exits at 60% of the running mean gap. Backed by real, cost-adjusted evidence on the original 10 Boom/Crash instruments (300–1000 range); the newer 50/150 variants haven't been backtested yet.">Bounded-Time Fade (Boom/Crash)</button>
       <button data-s="fvg" id="btnFvg" title="Any symbol — requires a valid, unmitigated Daily FVG in the trade direction first (the top-down anchor), then a smaller-timeframe FVG nested inside it, backed by an order-block/breaker candle; entry sits at the gap's 50% level on larger gaps. TP1 targets the last closed H4 candle's close (nearer, more reachable than a stale opposing swing), falling back to the swing level when the H4 close isn't on the right side. Redesigned per the TTRADES FVG-entry lesson — no evidence gathered on this exact version yet, and expect far fewer signals than the original looser version.">FVG Confluence</button>
       <button data-s="tdsfc" id="btnTDSFC" title="Any symbol — fixed D1→H4→H1→M15 cascade, independent of the timeframe strip above: D1 bias, H4 unmitigated zone + its own sweep/displacement reaction at the zone, H1 liquidity sweep + CHoCH on a displacement candle, M15's own liquidity sweep + CHoCH (starting after H1's CHoCH closes), M15 FVG entry, R≥2. Ported from Structure Ledger's TD-SFC tab, H4's reaction and M15's own sweep+CHoCH added per the source methodology's own examples/Step 4. Backtestable (Run Backtest/Batch Scan always fetch D1/H4/H1/M15 regardless of the timeframe strip) — no real evidence gathered yet, treat as unproven.">TD-SFC (Sweep→CHoCH→FVG)</button>
-      <button data-s="crt" id="btnCRT" title="Any symbol — fixed D1→M10 cascade, independent of the timeframe strip above: D1 bias via either a 3-candle CRT (range candle, sweep+reclaim candle, continuation candle) or a 3-candle Engulfing (engulfed, engulfing, continuation) — either is sufficient. M10 then needs its own structure shift (displacement break of a recent M10 swing) confirming the same direction, entry on a retracement into the FVG that shift leaves behind, R≥2. TP1 = the D1 range's 50% midpoint, TP2 = the range's opposite boundary. Fully independent of TD-SFC — no shared logic or constants. Backtestable (Run Backtest/Batch Scan always fetch D1/M10) — brand new, no real evidence gathered yet, treat as unproven.">CRT + Engulfing (D1→M10)</button>
+      <button data-s="crt" id="btnCRT" title="Any symbol — fixed D1→M10 cascade, independent of the timeframe strip above: D1 bias via either a 3-candle CRT (range candle, sweep+reclaim candle, continuation candle) or a 3-candle Engulfing (engulfed, engulfing, continuation) — either is sufficient. M10 then confirms entry via either an Order Block (last opposing candle before a displacement move) or a Morning/Evening Star (3-candle reversal), entry at the 50% level of whichever pattern's zone confirmed, R≥2. TP1 = the D1 range's 50% midpoint, TP2 = the range's opposite boundary. Fully independent of TD-SFC — no shared logic or constants. Backtestable (Run Backtest/Batch Scan always fetch D1/M10) — brand new, no real evidence gathered yet, treat as unproven.">CRT + Engulfing (D1→M10)</button>
     </div>
     <select id="btDepth" title="How far back to fetch (paginates for real depth)">
       <option value="1">~7 months</option>
@@ -2395,23 +2395,27 @@
   // computeFVGs, validateTicket). D1 validates bias via EITHER a 3-candle
   // CRT (range candle -> sweep+reclaim candle -> continuation candle) OR a
   // 3-candle Engulfing (engulfed -> engulfing -> continuation) — either is
-  // sufficient, not both. M10 then needs its own structure shift (a
-  // displacement break of a recent M10 swing — not a second sweep, since
-  // research on CRT is consistent that a bare touch/close-back-inside
-  // without an actual structure shift isn't real confirmation) within
-  // CRT_CHOCH_WINDOW bars of D1 validating, and entry sits on a
-  // retracement into the FVG that structure-shift candle leaves behind —
-  // same "shift findable, then FVG entry" shape TD-SFC uses at H1/M15,
-  // just D1->M10 directly instead of a four-timeframe cascade.
+  // sufficient, not both. M10 then confirms entry via EITHER an Order
+  // Block (the last opposing candle right before a displacement move in
+  // the bias direction) OR a Morning/Evening Star (3-candle reversal:
+  // long opposing candle, small indecision candle, strong candle closing
+  // back past the first candle's body) — either is sufficient, within
+  // CRT_CONFIRM_WINDOW bars of D1 validating. Entry sits at the 50% level
+  // of whichever pattern's own zone confirmed (the Order Block candle's
+  // range, or the Star's middle/indecision candle's range) — no separate
+  // FVG step, the pattern's zone IS the entry zone.
   let CRT_DISP_MULT = 1.5;        // displacement body >= mult x ATR(14) on M10
-  let CRT_CHOCH_WINDOW = 20;      // M10 structure shift must occur within this many M10 bars of D1 confirming
-  let CRT_SL_ATR_MULT = 0.1;      // stop = D1 invalidation extreme -/+ mult x ATR(14) on M10
+  let CRT_CONFIRM_WINDOW = 20;    // M10 Order Block/Star must occur within this many M10 bars of D1 confirming
+  let CRT_STAR_SMALL_FRAC = 0.5;  // the Star's middle candle's body must be smaller than this fraction of each neighbor's body
+  let CRT_SL_ATR_MULT = 0.1;      // stop = confirming zone's own extreme -/+ mult x ATR(14) on M10
   let CRT_MIN_R = 2;              // skip the setup if planned R falls short of this
   let CRT_INVALIDATION_BARS = 40; // cancel if this many M10 bars pass with no fill (~6.7h — a comparable window to TD-SFC's 20 M15 bars/5h, scaled for M10's faster bar rate)
 
   // d1Extreme is the price beyond which the D1 read itself is wrong — the
   // CRT branch's sweep wick, or the Engulfing branch's combined two-candle
-  // extreme — used for stop placement, never just "a bit below entry."
+  // extreme. Kept on the result for reference even though the stop is now
+  // anchored to the M10 confirmation zone's own extreme instead (a D1-scale
+  // stop was needlessly wide for an M10-scale entry).
   function findD1CRTBull(d1){
     const n = d1.length; if (n < 3) return null;
     const i = n-1;
@@ -2467,57 +2471,95 @@
     if (crt) return crt;
     return dir==='bull' ? findD1EngulfingBull(d1) : findD1EngulfingBear(d1);
   }
-  function findM10StructureShiftBull(m10, floorEpoch){
-    const lb = 2;
+  // Order Block: the last opposing candle immediately before a
+  // displacement move in the bias direction. Only the displacement candle
+  // itself is floored to after D1 confirms (same "only the confirming
+  // candle is floored, the level/candle it reacts off of can predate that"
+  // convention TD-SFC's own sweep/CHoCH functions use) — the OB candle
+  // one bar before it can be pre-floor real history.
+  function findM10OrderBlockBull(m10, floorEpoch){
     const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
     if (floorIdx < 0) return null;
-    const ceil = Math.min(m10.length-1, floorIdx + CRT_CHOCH_WINDOW);
-    for (let i=floorIdx; i<=ceil; i++){
-      const swingIdx = findLastSwingHigh(m10, lb, i-1);
-      if (swingIdx < 0) continue;
-      const level = m10[swingIdx].high;
-      if (m10[i].close > level && isDisplacementCandle(m10, i, CRT_DISP_MULT, true)) return { shiftIdx:i, brokenLevel:level };
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CONFIRM_WINDOW);
+    for (let i=Math.max(floorIdx,1); i<=ceil; i++){
+      const ob = m10[i-1];
+      if (ob.close < ob.open && isDisplacementCandle(m10, i, CRT_DISP_MULT, true)){
+        return { pattern:'orderblock', obIdx:i-1, dispIdx:i, zoneHigh:ob.high, zoneLow:ob.low };
+      }
     }
     return null;
   }
-  function findM10StructureShiftBear(m10, floorEpoch){
-    const lb = 2;
+  function findM10OrderBlockBear(m10, floorEpoch){
     const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
     if (floorIdx < 0) return null;
-    const ceil = Math.min(m10.length-1, floorIdx + CRT_CHOCH_WINDOW);
-    for (let i=floorIdx; i<=ceil; i++){
-      const swingIdx = findLastSwingLow(m10, lb, i-1);
-      if (swingIdx < 0) continue;
-      const level = m10[swingIdx].low;
-      if (m10[i].close < level && isDisplacementCandle(m10, i, CRT_DISP_MULT, false)) return { shiftIdx:i, brokenLevel:level };
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CONFIRM_WINDOW);
+    for (let i=Math.max(floorIdx,1); i<=ceil; i++){
+      const ob = m10[i-1];
+      if (ob.close > ob.open && isDisplacementCandle(m10, i, CRT_DISP_MULT, false)){
+        return { pattern:'orderblock', obIdx:i-1, dispIdx:i, zoneHigh:ob.high, zoneLow:ob.low };
+      }
     }
     return null;
   }
-  function findCRTEntryFVG(m10, dir, afterEpoch){
-    const fvgs = computeFVGs(m10);
-    const bullish = dir==='bull';
-    const candidates = fvgs.filter(g => g.direction===dir && !g.mitigated
-      && m10[g.end].epoch >= afterEpoch
-      && isDisplacementCandle(m10, g.start+1, CRT_DISP_MULT, bullish));
-    if (!candidates.length) return null;
-    return candidates[candidates.length-1];
+  // Morning/Evening Star: long opposing candle (A), small indecision
+  // candle (B), strong candle (C) closing back past A's body midpoint.
+  // The zone to re-enter on is B's own range — that's where the reversal
+  // actually pivoted. Only C (the confirming candle) is floored.
+  function findM10MorningStar(m10, floorEpoch){
+    const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
+    if (floorIdx < 0) return null;
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CONFIRM_WINDOW);
+    for (let i=Math.max(floorIdx,2); i<=ceil; i++){
+      const A = m10[i-2], B = m10[i-1], C = m10[i];
+      const aBody = Math.abs(A.open-A.close), bBody = Math.abs(B.open-B.close), cBody = Math.abs(C.open-C.close);
+      const aMid = (A.open+A.close)/2;
+      if (A.close < A.open && bBody < aBody*CRT_STAR_SMALL_FRAC && bBody < cBody*CRT_STAR_SMALL_FRAC
+          && C.close > C.open && C.close > aMid){
+        return { pattern:'star', aIdx:i-2, bIdx:i-1, cIdx:i, zoneHigh:B.high, zoneLow:B.low };
+      }
+    }
+    return null;
   }
-  function computeCRTEntry(fvg, dir){
-    const height = fvg.top - fvg.bottom;
-    return dir==='bull' ? fvg.top - 0.5*height : fvg.bottom + 0.5*height; // 50% retracement into the gap
+  function findM10EveningStar(m10, floorEpoch){
+    const floorIdx = m10.findIndex(c => c.epoch >= floorEpoch);
+    if (floorIdx < 0) return null;
+    const ceil = Math.min(m10.length-1, floorIdx + CRT_CONFIRM_WINDOW);
+    for (let i=Math.max(floorIdx,2); i<=ceil; i++){
+      const A = m10[i-2], B = m10[i-1], C = m10[i];
+      const aBody = Math.abs(A.open-A.close), bBody = Math.abs(B.open-B.close), cBody = Math.abs(C.open-C.close);
+      const aMid = (A.open+A.close)/2;
+      if (A.close > A.open && bBody < aBody*CRT_STAR_SMALL_FRAC && bBody < cBody*CRT_STAR_SMALL_FRAC
+          && C.close < C.open && C.close < aMid){
+        return { pattern:'star', aIdx:i-2, bIdx:i-1, cIdx:i, zoneHigh:B.high, zoneLow:B.low };
+      }
+    }
+    return null;
   }
-  // Same shape as checkTDInvalidation — filled/broken-level/mitigated/
-  // timed-out, just against CRT's own shift level and bar cap.
-  function checkCRTInvalidation(m10, dir, shift, fvg, entry){
-    for (let i=fvg.end+1; i<m10.length; i++){
+  // Order Block checked first, Star as fallback — same arbitrary-but-
+  // deterministic precedence as D1's CRT-then-Engulfing check; an OR gate,
+  // not a ranking.
+  function findM10Confirmation(m10, dir, floorEpoch){
+    if (dir==='bull'){
+      return findM10OrderBlockBull(m10, floorEpoch) || findM10MorningStar(m10, floorEpoch);
+    }
+    return findM10OrderBlockBear(m10, floorEpoch) || findM10EveningStar(m10, floorEpoch);
+  }
+  function computeCRTM10Entry(conf, dir){
+    const height = conf.zoneHigh - conf.zoneLow;
+    return dir==='bull' ? conf.zoneHigh - 0.5*height : conf.zoneLow + 0.5*height; // 50% retracement into the zone
+  }
+  // Same shape as checkTDInvalidation — filled/zone-breached/timed-out,
+  // just against CRT's own confirmation zone and bar cap.
+  function checkCRTInvalidation(m10, dir, conf, entry){
+    const confirmIdx = conf.pattern==='orderblock' ? conf.dispIdx : conf.cIdx;
+    for (let i=confirmIdx+1; i<m10.length; i++){
       const c = m10[i];
       const filled = dir==='bull' ? c.low <= entry : c.high >= entry;
       if (filled) return null;
-      const shiftBreach = dir==='bull' ? c.close < shift.brokenLevel : c.close > shift.brokenLevel;
-      if (shiftBreach) return `closed back through the broken level (${shift.brokenLevel}) before fill`;
+      const zoneBreach = dir==='bull' ? c.close < conf.zoneLow : c.close > conf.zoneHigh;
+      if (zoneBreach) return `closed back through the zone (${dir==='bull'?conf.zoneLow:conf.zoneHigh}) before fill`;
     }
-    if (fvg.mitigated) return 'FVG fully closed through before fill';
-    const barsSince = (m10.length-1) - fvg.end;
+    const barsSince = (m10.length-1) - confirmIdx;
     if (barsSince >= CRT_INVALIDATION_BARS) return `${barsSince} M10 candles passed with no fill (limit ${CRT_INVALIDATION_BARS})`;
     return null;
   }
@@ -2540,32 +2582,27 @@
         : `Engulfing: candle engulfed, confirmed with continuation beyond the engulfing candle's extreme`});
 
     if (!m10 || !m10.length){
-      steps.push({name:'M10 structure shift', status:'N/A', detail:'no M10 data yet'});
+      steps.push({name:'M10 Order Block / Star', status:'N/A', detail:'no M10 data yet'});
       return {dir, steps, status:'Watching', ticket:null, plannedR:null};
     }
     const d1ConfirmEpoch = d1[d1v.c3Idx].epoch + 86400; // after D1's confirmation candle closes
-    const shift = bullish ? findM10StructureShiftBull(m10, d1ConfirmEpoch) : findM10StructureShiftBear(m10, d1ConfirmEpoch);
-    if (!shift){
-      steps.push({name:'M10 structure shift', status:'N/A', detail:'no confirming M10 displacement break yet'});
+    const conf = findM10Confirmation(m10, dir, d1ConfirmEpoch);
+    if (!conf){
+      steps.push({name:'M10 Order Block / Star', status:'N/A', detail:'no confirming M10 Order Block or Morning/Evening Star yet'});
       return {dir, steps, status:'Watching', ticket:null, plannedR:null};
     }
-    steps.push({name:'M10 structure shift', status:'Pass', detail:`closed through ${shift.brokenLevel} on a displacement candle`});
+    steps.push({name:'M10 Order Block / Star', status:'Pass',
+      detail: conf.pattern==='orderblock'
+        ? `Order Block: zone [${conf.zoneLow}, ${conf.zoneHigh}], displacement confirmed`
+        : `${bullish?'Morning':'Evening'} Star: zone [${conf.zoneLow}, ${conf.zoneHigh}]`});
 
-    const shiftEpoch = m10[shift.shiftIdx].epoch;
-    const fvg = findCRTEntryFVG(m10, dir, shiftEpoch + 600);
-    if (!fvg){
-      steps.push({name:'M10 FVG', status:'N/A', detail:'no qualifying FVG formed after the structure shift yet'});
-      return {dir, steps, status:'Watching', ticket:null, plannedR:null};
-    }
-    steps.push({name:'M10 FVG', status:'Pass', detail:`gap [${fvg.bottom.toFixed(5)}, ${fvg.top.toFixed(5)}]`});
-
-    const entry = computeCRTEntry(fvg, dir);
+    const entry = computeCRTM10Entry(conf, dir);
     const atrM10 = computeATR(m10, m10.length-1, 14);
     if (!atrM10){
       steps.push({name:`R >= ${CRT_MIN_R}`, status:'N/A', detail:'not enough M10 history for ATR(14) yet'});
       return {dir, steps, status:'Watching', ticket:null, plannedR:null};
     }
-    const sl = bullish ? d1v.d1Extreme - CRT_SL_ATR_MULT*atrM10 : d1v.d1Extreme + CRT_SL_ATR_MULT*atrM10;
+    const sl = bullish ? conf.zoneLow - CRT_SL_ATR_MULT*atrM10 : conf.zoneHigh + CRT_SL_ATR_MULT*atrM10;
     const tp1 = d1v.rangeMid;
     const tp2 = bullish ? d1v.rangeHigh : d1v.rangeLow;
     // A fast M10 move can outrun a single D1 candle's range — if the entry
@@ -2585,11 +2622,12 @@
     steps.push({name:`R >= ${CRT_MIN_R}`, status: rPass?'Pass':'Fail', detail:`planned R = ${plannedR.toFixed(2)} (target ${tp1}, SL ${sl.toFixed(5)})`});
     if (!rPass) return {dir, steps, status:'Invalid', ticket:null, plannedR};
 
-    const invalidReason = checkCRTInvalidation(m10, dir, shift, fvg, entry);
+    const invalidReason = checkCRTInvalidation(m10, dir, conf, entry);
     const d = decimalsFor(curSym);
+    const confKey = conf.pattern==='orderblock' ? conf.obIdx : conf.bIdx;
     const ticket = validateTicket({
       dir, label:'CRT', entry, sl, tp1, tp2, rr1: plannedR, rr2, decimals: d,
-      key: `crt|${curSym}|${dir}|${fvg.start}|${fvg.end}`
+      key: `crt|${curSym}|${dir}|${conf.pattern}|${confKey}`
     });
     if (invalidReason || !ticket) return {dir, steps, status:'Invalid', ticket:null, plannedR, invalidReason};
     return {dir, steps, status:'Valid', ticket, plannedR};
@@ -2663,7 +2701,7 @@
     // walk-forward simulation has been built for it in this app yet (see
     // startBacktestFetch's guard) — it only drives the live ticket here.
     tdsfc: {label:'Backtestable, unproven', detail:'Mechanical port of the "Top-Down Sweep → CHoCH → FVG" setup: D1 bias, H4 zone + its own sweep/displacement reaction at the zone (per the source methodology\'s own example — unmitigated zone alone used to be treated as enough, now it also has to actually react), H1 liquidity sweep, H1 CHoCH on a displacement candle, M15 sweep + CHoCH (its own reaction, bounded to start after the H1 CHoCH closes — per Step 4, not just an FVG riding on H1\'s confirmation), M15 FVG entry, R>=2 gate. GATE itself is currently EXPERIMENTAL — D1 bias AND H1 sweep+CHoCH, with H4 zone/reaction excluded, testing whether H4 was the reason GATE never read ON; it still never blocks the ticket either way. Has its own no-lookahead walk-forward engine (D1/H4/H1 pointer-walked alongside an M15 fill simulation) and is included in Backtest/Batch Scan — but no real evidence has been gathered on it yet. Every rule is literal/testable; treat it as entirely unproven until a real run says otherwise.', cls:'val-thin'},
-    crt: {label:'Backtestable, brand new, unproven', detail:'D1 bias via either a 3-candle CRT (range/sweep+reclaim/continuation) or a 3-candle Engulfing (engulfed/engulfing/continuation) — either is sufficient. M10 confirms with its own structure shift (displacement break of a recent M10 swing, not a second sweep) within a bounded window, entry on a retracement into the FVG that shift leaves behind, R>=2 gate. TP1 = D1 range 50% midpoint, TP2 = the range\'s opposite boundary. Has its own no-lookahead walk-forward engine (D1 pointer-walked alongside an M10 fill simulation) and is included in Backtest/Batch Scan — assembled from general CRT/Engulfing trading convention, no combined "CRT+Engulfing" system exists in any source, and no real evidence has been gathered yet. Treat as entirely unproven.', cls:'val-thin'}
+    crt: {label:'Backtestable, brand new, unproven', detail:'D1 bias via either a 3-candle CRT (range/sweep+reclaim/continuation) or a 3-candle Engulfing (engulfed/engulfing/continuation) — either is sufficient. M10 confirms entry via either an Order Block (last opposing candle before a displacement move) or a Morning/Evening Star (3-candle reversal: long opposing candle, small indecision candle, strong candle closing back past the first candle\'s body) — either is sufficient, within a bounded window. Entry sits at the 50% level of whichever pattern\'s own zone confirmed (no separate FVG step), R>=2 gate. TP1 = D1 range 50% midpoint, TP2 = the range\'s opposite boundary. Has its own no-lookahead walk-forward engine (D1 pointer-walked alongside an M10 fill simulation) and is included in Backtest/Batch Scan — assembled from general CRT/Order Block/candlestick-pattern trading convention, no combined system like this exists in any source, and no real evidence has been gathered yet. Treat as entirely unproven.', cls:'val-thin'}
   };
 
   function strategyLabel(){
